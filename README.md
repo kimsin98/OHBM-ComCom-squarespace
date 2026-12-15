@@ -70,4 +70,5 @@ There are 2 ways of adding text beside an image:
 ## TODO
 
 - [x] Organize by date
-- [ ] Re-link all https://www.ohbmbrainmappingblog.com links
+- [ ] Re-link old domains: https://www.ohbmbrainmappingblog.com, pathlms
+- [ ] Put article credits in Excerpts
