@@ -33,6 +33,25 @@ from playwright.sync_api import sync_playwright
 CDP = 'http://127.0.0.1:9222'
 LOGO = 'OHBM Logo 400x400.jpg'
 PAUSE_BETWEEN_POSTS = 20
+# Slideshow posts whose images are already in an Asset Library folder named after the post slug
+# (files 01-..., 02-... in slideshow order). The Gallery block (Slideshow layout) takes them from there.
+GALLERY_ASSETS = {
+    'verba-volant-scripta-manent-ars-permanent',
+    'the-interplay-between-neuroscience-and-art',
+    'ohbm-annual-meeting-matching-game',
+    'you-spoke-we-listened-steering-a-new-course-with-respect-to-gender-equity',
+    'bringing-great-minds-together-and-signaling-to-ohbm-in-rome-human-brain-mapping-israel-1st-conference',
+    'ohbm-2017-student-and-postdoc-sig-announces-mentorship-and-career-development-initiatives',
+}
+# Posts whose Weebly grid gallery holds just two images: entered as two Image blocks side by side (Sin)
+GRID_AS_SIDE_BY_SIDE = {
+    'effective-self-management-for-early-career-researchers-in-the-natural-sciences',
+    'heidi-johansen-berg-interviews-charlie-stagg',
+}
+# Posts whose two columns hold the same number of blocks that line up: entered row by row (Sin)
+SIDE_BY_SIDE_BY_ROWS = {
+    'diversity-and-equitable-representation-among-leadership-and-educational-roles-within-ohbm',
+}
 
 
 class Stop(Exception):
@@ -210,9 +229,24 @@ class Editor:
         if got != html:
             raise Stop('code block text differs from what was entered')
 
-    def library_pick(self, filename):
-        """In the open image library dialog, select `filename` and press ADD."""
+    def library_pick(self, filename, folder=None):
+        """In the open image library dialog, select `filename` (inside Asset folder `folder`, if given)
+        and press ADD. The dialog reopens in the folder used last, so go back to All Files first."""
         lib = self.page.locator('[role=dialog]').filter(has_text='My Library').last
+        time.sleep(1)
+        top = lib.get_by_text('All Files', exact=True)
+        if top.count() and top.first.is_visible():
+            top.first.click(); time.sleep(3)
+        if folder:
+            lib.get_by_text(folder, exact=True).first.click(); time.sleep(4)
+            tile = lib.locator(f'button[data-test=asset-item][aria-label="{filename}"]')
+            if tile.count() != 1:
+                raise Stop(f'"{filename}" not found in Asset folder {folder}')
+            tile.scroll_into_view_if_needed(); tile.click(); time.sleep(2)
+            if not lib.get_by_text(re.compile(r'^1 selected$', re.I)).count():
+                raise Stop('library selection did not register')
+            lib.locator('button[aria-label="add-image-button"]').click(); time.sleep(4)
+            return
         lib.locator('input').first.click()
         self.page.keyboard.type(filename.rsplit('.', 1)[0], delay=60); self.page.keyboard.press('Enter'); time.sleep(3)
         tile = lib.get_by_text(filename, exact=True)
@@ -285,6 +319,100 @@ class Editor:
                 return
         raise Stop('video did not load')
 
+    def gallery_images(self):
+        """File names of the images in the (last) Gallery block of the draft, in order, without repeats."""
+        got = self.F.locator('.sqs-block-gallery').last.evaluate(
+            "g => [...g.querySelectorAll('img')].map(i => (i.getAttribute('data-src') || i.src || '').split('?')[0].split('/').pop())")
+        return list(dict.fromkeys(n for n in got if n))
+
+    def gallery_from_folder(self, folder, names):
+        """Gallery block panel: + > Search Images > open the Asset folder, tick `names` in order, ADD.
+        The gallery keeps the order in which the images were ticked."""
+        add = [b for b in self.page.locator('button.add-item').all() if b.is_visible()]
+        if len(add) != 1:
+            raise Stop('gallery "+" button not found')
+        add[0].click(); time.sleep(2)
+        self.page.get_by_text('Search Images', exact=True).click(); time.sleep(4)
+        lib = self.page.locator('[role=dialog]').filter(has_text='My Library').last
+        lib.get_by_text(folder, exact=True).first.click(); time.sleep(4)
+        if lib.locator('button[data-test=asset-item]').count() != len(names):
+            raise Stop(f'Asset folder {folder} does not hold exactly {len(names)} files')
+        if not lib.get_by_text('Name A-Z', exact=True).count():
+            lib.get_by_text('Newest', exact=True).click(); time.sleep(1.5)
+            self.page.get_by_text('Name A-Z', exact=True).last.click(); time.sleep(3)
+        for k, n in enumerate(names, 1):
+            tile = lib.locator(f'button[data-test=asset-item][aria-label="{n}"]')
+            if tile.count() != 1:
+                raise Stop(f'{n} not found in Asset folder {folder}')
+            tile.scroll_into_view_if_needed(); tile.hover(); time.sleep(0.5)
+            box = lib.locator(f'input[aria-label="Asset {n}"]')
+            box.click(); time.sleep(0.8)
+            if box.get_attribute('data-test') != 'checkbox-checked' \
+                    or not lib.get_by_text(re.compile(rf'^{k} selected$', re.I)).count():
+                raise Stop(f'ticking {n} did not add it to the selection')
+        lib.locator('button[aria-label="add-image-button"]').click()
+        for _ in range(90):
+            time.sleep(1)
+            if not lib.count() or not lib.is_visible():
+                got = self.gallery_images()
+                if got == names:
+                    time.sleep(2)
+                    return
+        raise Stop(f'gallery images are not the {len(names)} expected, in order')
+
+    def gallery_titles(self, names, titles):
+        """Content tab of the Gallery panel: give each image a title (gear button > Edit Image > title > Save)."""
+        for n, t in zip(names, titles):
+            item = self.page.locator('.sqs-content-item-image').filter(has=self.page.locator(f'img[data-src$="/{n}"]'))
+            if item.count() != 1:
+                raise Stop(f'{n} not found in the gallery panel')
+            item.scroll_into_view_if_needed(); item.hover(); time.sleep(0.8)
+            item.locator('.button.image-info').click(); time.sleep(2)
+            box = [b for b in self.page.locator('input[name=title]').all() if b.is_visible()]
+            if len(box) != 1:
+                raise Stop('image title field not found')
+            box[0].click(); self.page.keyboard.press('Control+a'); self.page.keyboard.press('Delete')
+            self.page.keyboard.type(t, delay=60); time.sleep(0.5)
+            if box[0].input_value() != t:
+                raise Stop(f'title of {n} not entered')
+            self.page.locator('input.saveAndClose').last.click(); time.sleep(2)
+            if box[0].is_visible():
+                raise Stop('Edit Image dialog did not close')
+
+    def check_option(self, name, on):
+        el = self.page.locator(f'.sqs-check.name-{name}').last
+        for _ in range(2):
+            if (el.locator('.check-element.active').count() > 0) == on:
+                return
+            el.locator('.title').click(); time.sleep(1.5)
+        raise Stop(f'could not set gallery option {name}')
+
+    def gallery_slideshow(self):
+        """Design tab: Slideshow layout, previous/next arrows on, cropping off (Sin, 16 Dec 2026)."""
+        self.page.get_by_text('Design', exact=True).last.click(); time.sleep(2)
+        self.page.get_by_text('Slideshow', exact=True).last.click(); time.sleep(3)
+        if not self.page.locator('.sqs-check.name-controls').count():  # an option only the Slideshow layout has
+            raise Stop('gallery layout did not change to Slideshow')
+        self.check_option('controls', True)
+        self.check_option('auto-crop', False)
+        self.store_strip_height()
+
+    def store_strip_height(self):
+        """The thumbnail strip height is only saved once the slider is moved; while it is unsaved the published
+        slideshow shows no thumbnails and its titles spill below it. Move the slider one step up and back."""
+        f = self.page.locator('.sqs-slider.name-thumbnail-strip-height').last
+        thumb = f.locator('.yui3-slider-thumb')
+        thumb.scroll_into_view_if_needed(); thumb.focus(); time.sleep(0.3)
+        value = lambda: int(f.inner_text().split()[0])
+        before = value()
+        for key, done in (('ArrowRight', lambda: value() > before), ('ArrowLeft', lambda: value() == before)):
+            for _ in range(4):
+                if done():
+                    break
+                thumb.focus(); self.page.keyboard.press(key); time.sleep(0.8)
+            if not done():
+                raise Stop('could not set the thumbnail strip height')
+
     # ----- moving blocks
     def label_of(self, block):
         bb = block.bounding_box()
@@ -305,6 +433,54 @@ class Editor:
         for k in range(1, 21):
             self.page.mouse.move(cx + (tx - cx) * k / 20, cy + (ty - cy) * k / 20); time.sleep(0.06)
         time.sleep(1); self.page.mouse.up(); time.sleep(2.5)
+
+    def visible_markers(self):
+        marker = self.F.locator('.sqs-layout-insert-marker')
+        out = []
+        for i in range(marker.count()):
+            m = marker.nth(i).bounding_box()
+            if m and m['width'] > 0 and m['height'] > 0:
+                out.append(m)
+        return out
+
+    def drag_below(self, block, target):
+        """Drag `block` to just below `target` inside target's column. Lets go only when the editor's
+        insert marker is a line along target's lower edge, as wide as target; otherwise undoes and stops."""
+        vh = self.vh()
+        t, a = target.bounding_box(), block.bounding_box()
+        if a['y'] + 40 - (t['y'] + t['height'] - 150) > vh - 120:
+            raise Stop('block to drag is too far below its target')
+        self.wheel_to(t['y'] + t['height'] - 150, a['y'] + 40)
+        sx, sy = self.label_of(block)
+        tb = target.bounding_box()
+        if not 60 < tb['y'] + tb['height'] < vh - 60:
+            raise Stop('lower edge of the target is off screen')
+        self.page.mouse.move(sx, sy); time.sleep(0.4); self.page.mouse.down(); time.sleep(0.3)
+        for k in range(1, 6):
+            self.page.mouse.move(sx + 4 * k, sy + 4 * k); time.sleep(0.08)
+        cx, cy = sx + 20, sy + 20
+        seen = []
+        # the drop zone "below this block" lies some way above its lower edge (nearer the edge the editor
+        # offers "below the whole row"): move up from the edge until the marker shows
+        for off in range(6, int(max(min(tb['height'] / 2, 220), 7)), 10):
+            tx, ty = tb['x'] + tb['width'] / 2, tb['y'] + tb['height'] - off
+            if ty < 70:
+                break
+            for k in range(1, 6):
+                self.page.mouse.move(cx + (tx - cx) * k / 5, cy + (ty - cy) * k / 5); time.sleep(0.05)
+            cx, cy = tx, ty
+            time.sleep(0.6)
+            ms = self.visible_markers()
+            seen.append([{k: round(v) for k, v in m.items()} for m in ms])
+            mk = ms[-1] if ms else None
+            if mk and abs(mk['width'] - tb['width']) < 15 and abs(mk['x'] - tb['x']) < 15 \
+                    and mk['height'] < 30 and abs(mk['y'] - (tb['y'] + tb['height'])) < 40:
+                self.page.mouse.up(); time.sleep(2.5)
+                return
+        self.page.mouse.up(); time.sleep(2)
+        self.page.locator('button[aria-label="Undo"]').first.click(); time.sleep(2.5)
+        tgt = {k: round(v) for k, v in tb.items()}
+        raise Stop(f'could not find a drop spot below the block (undone); target {tgt}, markers seen {seen}')
 
     def drag_beside(self, block, target, where):
         """Drag `block` to the 'left'/'right' of `target`. Lets go only when the editor's insert marker
@@ -329,9 +505,11 @@ class Editor:
         for k in range(1, 6):
             self.page.mouse.move(sx + 4 * k, sy + 4 * k); time.sleep(0.08)
         cx, cy = sx + 20, sy + 20
-        for off in (120, 160, 90, 200):
+        # near a full-width block's edge the editor offers "beside the whole post": try further in too.
+        # Keep away from the window's top and bottom, where the editor scrolls while dragging.
+        for off in (120, 160, 200, 250, 300, 90):
             tx = tb['x'] + tb['width'] - off if where == 'right' else tb['x'] + off
-            lo, hi = max(tb['y'] + 30, 80), min(tb['y'] + tb['height'] - 30, vh - 60)
+            lo, hi = max(tb['y'] + 30, 200), min(tb['y'] + tb['height'] - 30, vh - 160)
             if lo > hi:
                 break
             ty = min(max(tb['y'] + min(tb['height'] / 2, 300), lo), hi)
@@ -354,6 +532,11 @@ class Editor:
 
     def set_split(self, left_block, right_block, left_pct):
         lb, rb = left_block.bounding_box(), right_block.bounding_box()
+        if not 100 < min(lb['y'], rb['y']) < self.vh() - 200:
+            # the resizer is grabbed near the top of the row: bring the top into view
+            top = min(lb['y'], rb['y'])
+            self.wheel_to(top, top + 200)
+            lb, rb = left_block.bounding_box(), right_block.bounding_box()
         left, right = lb['x'], rb['x'] + rb['width']
         self.page.mouse.move(rb['x'] - 2, rb['y'] + min(60, rb['height'] / 2)); time.sleep(1)
         rs = self.F.locator('.sqs-resizer')
@@ -446,6 +629,12 @@ class Editor:
         if (ex.count() and ex.first.is_visible()) or settings.count():
             for _ in range(2):
                 self.page.keyboard.press('Escape'); time.sleep(0.8)
+        lib = self.page.locator('[role=dialog]').filter(has_text='My Library')
+        if lib.count() and lib.last.locator('button[aria-label="Close"]').count():
+            lib.last.locator('button[aria-label="Close"]').click(); time.sleep(2)
+        if settings.count():
+            # unsaved settings are dropped; progress shows they were not saved
+            settings.last.get_by_text(re.compile(r'^close$', re.I)).first.click(); time.sleep(3)
         if settings.count():
             raise Halt('post settings dialog would not close after an error')
         if ex.count() and ex.first.is_visible():
@@ -469,7 +658,7 @@ class Editor:
 
 # ---------------------------------------------------------------- one post
 def block_count(steps):
-    return sum(len(s['columns']) if s['type'] == 'side_by_side' else 1 for s in steps)
+    return sum(sum(len(c['steps']) for c in s['columns']) if s['type'] == 'side_by_side' else 1 for s in steps)
 
 
 def skip_reason(post):
@@ -481,12 +670,13 @@ def skip_reason(post):
             return 'image missing: ' + w
     for s in post['steps']:
         if s['type'] == 'gallery':
-            return 'has a gallery/slideshow'
+            if post['url_slug'] not in GALLERY_ASSETS:
+                return 'has a gallery/slideshow'
         if s['type'] == 'side_by_side':
-            if len(s['columns']) != 2 or any(len(c['steps']) != 1 or c['steps'][0]['type'] not in ('code', 'image')
+            if len(s['columns']) != 2 or any(not c['steps'] or any(x['type'] not in ('code', 'image', 'embed') for x in c['steps'])
                                              for c in s['columns']):
-                return 'side-by-side layout other than two single blocks'
-        elif s['type'] not in ('code', 'image', 'embed', 'line'):
+                return 'side-by-side layout other than two columns of text, image and video blocks'
+        elif s['type'] not in ('code', 'image', 'embed', 'line', 'gallery', 'accordion'):
             return f'unhandled block type {s["type"]}'
     return None
 
@@ -505,6 +695,23 @@ class Entry:
         self.slug = self.post['url_slug']
         self.title = TITLE_CASE.get(self.slug, self.post['title'])
         self.images = {i['token']: i for i in self.post['images']}
+        if self.slug in GRID_AS_SIDE_BY_SIDE:
+            self.post['steps'] = [
+                {'type': 'side_by_side', 'columns': [
+                    {'width_percent': 50, 'steps': [{'type': 'image', 'image': t, 'caption': '', 'alt': ''}]}
+                    for t in st['images']]}
+                if st['type'] == 'gallery' and len(st['images']) == 2 else st
+                for st in self.post['steps']]
+        if self.slug in SIDE_BY_SIDE_BY_ROWS:
+            rows = []
+            for st in self.post['steps']:
+                if st['type'] == 'side_by_side' and len({len(c['steps']) for c in st['columns']}) == 1:
+                    rows += [{'type': 'side_by_side', 'columns': [
+                        {'width_percent': c['width_percent'], 'steps': [c['steps'][r]]} for c in st['columns']]}
+                        for r in range(len(st['columns'][0]['steps']))]
+                else:
+                    rows.append(st)
+            self.post['steps'] = rows
         self.progress_file = work / 'progress.json'
 
     # ----- progress
@@ -540,25 +747,142 @@ class Entry:
             self.ed.insert_at_end('Video'); self.ed.set_video(step['url']); self.ed.esc()
         elif t == 'line':
             self.ed.insert_at_end('Line'); self.ed.esc()
+        elif t == 'gallery':
+            self.add_gallery(step)
+        elif t == 'accordion':
+            self.add_accordion(step)
+
+    def add_accordion(self, step):
+        """Accordion block: it starts with 3 items; keep one per step item, give each a title and a
+        description. The description is typed; a line starting "1. " becomes a numbered list."""
+        ed, page, kb = self.ed, self.ed.page, self.ed.page.keyboard
+        ed.insert_at_end('Accordion')
+
+        def panel_button(text):
+            bs = [b for b in page.locator('button').filter(has_text=text).all()
+                  if b.is_visible() and b.bounding_box()['x'] > 1300]
+            if len(bs) != 1:
+                raise Stop(f'accordion panel: button "{text}" not found')
+            return bs[0]
+        items = step['items']
+        for k in range(3, len(items), -1):
+            page.locator(f'button[aria-label="Delete Accordion Item {k}"]').click(); time.sleep(1.5)
+            if page.locator(f'button[aria-label="Delete Accordion Item {k}"]').count():
+                raise Stop(f'accordion item {k} was not deleted')
+        if len(items) > 3:
+            raise Stop('more than 3 accordion items: not handled')
+        for k, it in enumerate(items, 1):
+            panel_button(f'Accordion Item {k}').click(); time.sleep(2.5)
+            t = [i for i in page.locator('input').all() if i.is_visible() and i.input_value() == f'Accordion Item {k}']
+            if len(t) != 1:
+                raise Stop('accordion item title field not found')
+            t[0].click(); kb.press('Control+a'); kb.type(it['title'], delay=50); time.sleep(0.5)
+            if t[0].input_value() != it['title']:
+                raise Stop('accordion item title not entered')
+            d = [e for e in page.locator('.tiptap.ProseMirror').all() if e.is_visible() and e.bounding_box()['x'] > 1500]
+            if len(d) != 1:
+                raise Stop('accordion item description field not found')
+            d[0].click(); kb.press('Control+a'); kb.press('Delete'); time.sleep(0.3)
+            lines = [H.unescape(re.sub(r'<[^>]+>', '', li)) for li in re.findall(r'<li>(.*?)</li>', it['html'])]
+            if not it['html'].startswith('<ol>') or not lines:
+                raise Stop('accordion description: only a numbered list is handled')
+            kb.type('1. ', delay=50)
+            for j, line in enumerate(lines):
+                if j:
+                    kb.press('Enter')
+                kb.type(line, delay=30)
+            time.sleep(1.5)
+            got = d[0].evaluate("e => e.querySelector('ol') ? [...e.querySelectorAll('ol > li')].map(l => l.innerText.trim()) : null")
+            if got != lines:
+                raise Stop(f'accordion description differs: {got}')
+            panel_button('Back').click(); time.sleep(1.5)
+        ed.esc()
+
+    def add_gallery(self, step):
+        names = self.gallery_names()
+        if len(names) != len(step['images']):
+            raise Stop(f'{len(names)} images downloaded for the gallery, the post has {len(step["images"])}')
+        self.ed.insert_at_end('Gallery')
+        self.ed.gallery_from_folder(self.slug, names)
+        if step.get('titles'):
+            self.ed.gallery_titles(names, step['titles'])
+        self.ed.gallery_slideshow()
+        self.ed.esc()
+
+    def gallery_names(self):
+        """The slideshow images as uploaded to the Asset folder named after the post: 01-..., 02-..."""
+        return sorted(f.name for f in (self.work / 'galleries' / self.slug).iterdir() if re.match(r'\d\d-', f.name))
 
     def add_step(self, step):
         if step['type'] != 'side_by_side':
             self.add(step)
             return
         left, right = step['columns']
-        self.add(left['steps'][0])
-        self.add(right['steps'][0])
+        # start a row with one block of each column: the first block of one column, then the other
+        # column's first block dragged beside it. A video block stays put: the other block is dragged.
+        lv, rv = (c['steps'][0]['type'] == 'embed' for c in (left, right))
+        if lv and rv:
+            raise Stop('two video blocks side by side: not handled')
+        if lv or (not rv and len(left['steps']) <= len(right['steps'])):
+            self.add(left['steps'][0]); self.add(right['steps'][0]); where = 'right'
+        else:
+            self.add(right['steps'][0]); self.add(left['steps'][0]); where = 'left'
         b = self.ed.content()
-        a, z = b[-2], b[-1]
-        self.ed.drag_beside(z, a, 'right')
+        self.ed.drag_beside(b[-1], b[-2], where)
         b = self.ed.content()
         a, z = b[-2], b[-1]
         if abs(a.bounding_box()['y'] - z.bounding_box()['y']) > 2 or self.ed.full_width(a):
             raise Stop('blocks did not end up side by side')
         self.ed.set_split(a, z, left['width_percent'])
         self.ed.esc()
+        # the other blocks: each added at the end, then dragged below the last block of its column
+        n = [1, 1]
+        for side, col in enumerate((left, right)):
+            for st in col['steps'][1:]:
+                self.add(st)
+                b = self.ed.content()
+                row = b[-1 - sum(n):-1]
+                target = row[n[0] - 1] if side == 0 else row[-1]
+                self.ed.drag_below(b[-1], target)
+                n[side] += 1
+                b = self.ed.content()
+                row = b[-sum(n):]
+                cols = (row[:n[0]], row[n[0]:])
+                tb = target.bounding_box()
+                new = cols[side][-1].bounding_box()
+                if abs(new['x'] - tb['x']) > 4 or abs(new['width'] - tb['width']) > 6 or new['y'] <= tb['y']:
+                    raise Stop('block did not end up below the last block of its column')
+                self.ed.esc()
+        b = self.ed.content()
+        row = b[-sum(n):]
+        lx = {round(x.bounding_box()['x']) for x in row[:n[0]]}
+        rx = {round(x.bounding_box()['x']) for x in row[n[0]:]}
+        if len(lx) != 1 or len(rx) != 1 or min(rx) <= max(lx) + 100 \
+                or abs(row[0].bounding_box()['y'] - row[n[0]].bounding_box()['y']) > 2:
+            raise Stop(f'columns are not as expected: left x {lx}, right x {rx}')
 
     # ----- settings
+    def featured(self):
+        """(file name, Asset folder or None) of the featured image. An image that appears only in a
+        slideshow was never uploaded as an Image block: take it from the slideshow's Asset folder."""
+        post = self.post
+        if not post['featured_image']:
+            return post['featured_from_library'] or LOGO, None
+        tok = next(i['token'] for i in post['images'] if i['file'] == post['featured_image'])
+
+        def image_tokens(steps):
+            for st in steps:
+                if st['type'] == 'side_by_side':
+                    for c in st['columns']:
+                        yield from image_tokens(c['steps'])
+                elif st['type'] == 'image':
+                    yield st['image']
+        if tok not in set(image_tokens(post['steps'])) and self.slug in GALLERY_ASSETS:
+            for st in post['steps']:
+                if st['type'] == 'gallery' and tok in st['images']:
+                    return self.gallery_names()[st['images'].index(tok)], self.slug
+        return post['featured_image'], None
+
     def settings(self):
         ed, page, post = self.ed, self.ed.page, self.post
         d = ed.F.locator('time.blog-meta-item--date').first
@@ -569,7 +893,7 @@ class Entry:
         # featured image
         if not dlg.get_by_text(re.compile(r'^remove image$', re.I)).count():
             page.get_by_text(re.compile(r'^search for images$', re.I)).first.click(); time.sleep(3)
-            ed.library_pick(post['featured_image'] or post['featured_from_library'] or LOGO)
+            ed.library_pick(*self.featured())
         if not dlg.get_by_text(re.compile(r'^remove image$', re.I)).count():
             raise Stop('featured image not set')
         # excerpt
@@ -606,14 +930,19 @@ class Entry:
             raise Stop('status is not Needs Review')
         got = fr.evaluate("""() => [...document.querySelector('.blog-item-content').querySelectorAll('.sqs-block')].map(b => {
             const img = b.querySelector('img');
-            return {kind: (b.className.match(/sqs-block-(code|image|video|horizontalrule|gallery)/) || [])[1],
+            return {kind: (b.className.match(/sqs-block-(code|image|video|horizontalrule|gallery|accordion)/) || [])[1],
                     src: img ? (img.getAttribute('data-src') || img.src).split('/').pop() : null,
+                    text: b.textContent,
+                    titles: [...b.querySelectorAll('.meta-title')].map(t => t.textContent.trim()),
+                    srcs: [...b.querySelectorAll('img')].map(i => (i.getAttribute('data-src') || i.src || '').split('?')[0].split('/').pop()),
+                    gjson: b.classList.contains('sqs-block-gallery') ? JSON.parse(b.getAttribute('data-block-json') || '{}') : null,
                     caption: (b.querySelector('figcaption, .image-caption') || {}).innerText || '',
                     html: b.classList.contains('sqs-block-code') ? b.querySelector('.sqs-block-content').innerHTML : ''}; })""")
         exp = []
         for st in post['steps']:
-            exp += [c['steps'][0] for c in st['columns']] if st['type'] == 'side_by_side' else [st]
-        kinds = {'code': 'code', 'image': 'image', 'embed': 'video', 'line': 'horizontalrule'}
+            exp += [x for c in st['columns'] for x in c['steps']] if st['type'] == 'side_by_side' else [st]
+        kinds = {'code': 'code', 'image': 'image', 'embed': 'video', 'line': 'horizontalrule', 'gallery': 'gallery',
+                 'accordion': 'accordion'}
 
         def norm(s):
             return re.sub(r'\s+', ' ', H.unescape(re.sub(r'<[^>]+>', ' ', s))).strip()
@@ -628,6 +957,21 @@ class Entry:
                     problems.append(f"image {g['src']} != {want}")
                 if norm(e.get('caption') or '') != norm(g['caption']):
                     problems.append('caption differs')
+            elif e['type'] == 'gallery':
+                gj = g['gjson'] or {}
+                if (gj.get('design'), gj.get('controls'), gj.get('auto-crop')) != ('slideshow', True, False):
+                    problems.append('gallery is not a Slideshow with arrows and no cropping')
+                if not gj.get('thumbnail-strip-height'):
+                    problems.append('thumbnail strip height not saved (no thumbnails shown)')
+                if list(dict.fromkeys(n for n in g['srcs'] if n)) != self.gallery_names():
+                    problems.append('gallery images differ')
+                if e.get('titles') and g['titles'][:len(e['titles'])] != e['titles']:
+                    problems.append(f"gallery titles are {g['titles']}")
+            elif e['type'] == 'accordion':
+                for it in e['items']:
+                    want = [it['title']] + re.findall(r'<li>(.*?)</li>', it['html'])
+                    if any(norm(w) not in norm(g['text']) for w in want):
+                        problems.append('accordion text differs')
             elif e['type'] == 'code':
                 if norm(e['html']) not in norm(g['html']):
                     problems.append('text differs: ' + norm(e['html'])[:50])
@@ -647,11 +991,16 @@ class Entry:
                 w = 'empty byline'
             elif w.startswith('embed:'):
                 w = 'check video plays'
+            elif w.startswith('slideshow of'):
+                w = f'slideshow entered as a Gallery block (Slideshow), images from Asset folder {self.slug}'
             elif w.startswith('title is all caps'):
                 w = 'title changed from all caps to title case'
             if w not in out:
                 out.append(w)
-        out.append(f"original date {self.post['date']}: set when publishing")
+        if self.slug in GRID_AS_SIDE_BY_SIDE:
+            out.append('two-image gallery entered as two images side by side')
+        if self.slug in SIDE_BY_SIDE_BY_ROWS:
+            out.append('two-column layout entered row by row, each row two blocks side by side')
         if any(s['type'] == 'side_by_side' for s in self.post['steps']):
             out.append('side-by-side widths rounded to the 12-column grid')
         if any(s.get('alt') for s in self.post['steps'] if s['type'] == 'image'):
